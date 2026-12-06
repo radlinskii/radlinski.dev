@@ -3,7 +3,7 @@ title: "Setup Immich with backup and verify recovery"
 description: "Step-by-step guide for setting up automated Immich backups with Backrest and Backblaze B2, including full restore testing, database dump coordination via SSH, and monitoring with Home Assistant."
 tldr: "Immich backup with Backrest with Home Assistant failure notifications sending data to Backblaze B2 from separate containers with shared mount point."
 pubDate: 2026-07-05
-updatedDate: 2026-07-06
+updatedDate: 2026-12-06
 heroImage: "/posts/immich-backup/immich-backup.jpg"
 heroImageAlt: "Immich backup setup diagram"
 ---
@@ -610,49 +610,51 @@ log "All services recovered successfully"
 
 ## Full backup restore procedure
 
-### 1. Download the backup from Backrest
+All commands run on the Proxmox host, except step 7, which runs inside the new container. `<ID>` is the ID of the new Immich container.
 
-Download it to `/mnt/immich-media/test-backup/`
+### 1. Restore the snapshot with Backrest
 
-### 2. After the files are downloaded check the permissions
+In the Backrest UI, open the latest snapshot and choose **Restore to path**, with `/mnt/immich-media/test-backup` as the target. Don't use **Download**: it sends everything through your browser to your laptop, while Restore to path pulls the data from B2 straight onto the server.
 
-They should be set to the group `immich-media` with gid `20000` - the group should have `rwx` permissions when you run `ls`. Also you can use `getfacl` to see the default ACL, it should be there in place already.
+It takes a while. My ~44 GB library took about 45 minutes.
 
-In case permissions are wrong, run (on the host):
+### 2. Find the restored data
+
+restic recreates the full original path under the target, so the data ends up in:
+
+```txt
+/mnt/immich-media/test-backup/mnt/immich-media/
+```
+
+### 3. Check the permissions
+
+restic restores ownership and ACLs, so the folders should already belong to the group `immich-media` (gid `20000`) with `rwx`. Check with `ls -la` and `getfacl`. If they're wrong, fix them:
 
 ```bash
 chmod -R g+rwX /mnt/immich-media/test-backup
-setfacl -R -d -m g:20000:rwX /mnt/immich-media/test-backup
+setfacl -R -m g:20000:rwX -m d:g:20000:rwX /mnt/immich-media/test-backup
 ```
 
-### 3. Check the exact path of the immich directories
+`g:20000:rwX` fixes the files that are already there, `d:g:20000:rwX` is the default ACL that new files inherit.
 
-During the test it was:
+### 4. Create a new Immich container
 
-```txt
-/mnt/immich-media/test-backup/immich-media/
-```
-
-### 4. Create new LXC for new Immich instance
-
-Using the helper script: [community-scripts.org/scripts/immich](https://community-scripts.org/scripts/immich),
-
-### 5. Stop the container after it is installed
+Install it with the helper script ([community-scripts.org/scripts/immich](https://community-scripts.org/scripts/immich)) using the default settings, and note the container ID it gets. Then stop it:
 
 ```bash
-pct stop 115
+pct stop <ID>
 ```
 
-### 6. In the config of new lxc container add mount point and id mappings
+### 5. Mount the restored data
 
 ```bash
-nvim /etc/pve/lxc/115.conf
+nvim /etc/pve/lxc/<ID>.conf
 ```
 
-and add the following:
+Add the mount point and the same id mappings as the original Immich container:
 
 ```txt
-mp0: /mnt/immich-media/test-backup/immich-media/,mp=/mnt/immich-media
+mp0: /mnt/immich-media/test-backup/mnt/immich-media/,mp=/mnt/immich-media
 
 lxc.idmap: u 0 100000 65536
 lxc.idmap: g 0 100000 20000
@@ -660,92 +662,61 @@ lxc.idmap: g 20000 20000 1
 lxc.idmap: g 20001 120001 45535
 ```
 
-### 7. Inside the new LXC container run
+### 6. Add the Immich user to the shared group
 
 ```bash
-pct start 115
+pct start <ID>
+pct exec <ID> -- bash -c "groupadd -g 20000 sharedmedia && usermod -aG sharedmedia immich && id immich"
+pct reboot <ID>
 ```
 
-```bash
-pct exec 115 -- bash -c "groupadd -g 20000 sharedmedia && usermod -aG sharedmedia immich"
-```
+The output of `id immich` should list `20000(sharedmedia)`.
+
+### 7. Point Immich at the restored data
+
+Enter the container with `pct enter <ID>` and run the steps from the [helper script guide](https://github.com/community-scripts/ProxmoxVE/discussions/5075):
 
 ```bash
-pct reboot 115
-```
-
-### 8. Set the upload location for new Immich container
-
-Set `/mnt/immich-media/test-backup/immich-media/` as the location for uploads.
-
-Steps taken from official guide of the Immich LXC Helper Script - [GitHub discussion](https://github.com/community-scripts/ProxmoxVE/discussions/5075)
-
-<div style="padding-left: 1.5rem; border-left: 4px solid var(--accent2);">
-
-#### a. Enter the new container
-
-```bash
-pct enter 115
-```
-
-#### b. Stop Immich
-
-```bash
+# stop Immich
 systemctl stop immich-web immich-ml
-```
 
-#### c. Open .env file
-
-```bash
+# set IMMICH_MEDIA_LOCATION=/mnt/immich-media
 vi /opt/immich/.env
-```
 
-#### d. Change the location env var
-
-```txt
-IMMICH_MEDIA_LOCATION=/mnt/immich-media
-```
-
-#### e. Remove old symlinks
-
-```bash
-rm /opt/immich/app/upload
-rm /opt/immich/app/machine-learning/upload
-```
-
-#### f. Create new symlinks
-
-```bash
+# replace the helper script's upload symlinks
+rm /opt/immich/app/upload /opt/immich/app/machine-learning/upload
 ln -sf /mnt/immich-media /opt/immich/app/upload
 ln -sf /mnt/immich-media /opt/immich/app/machine-learning/upload
-```
 
-#### g. Ensure the ownership of the `immich` directory
-
-```bash
+# fix ownership, start Immich and watch the logs
 chown -R immich:immich /opt/immich
-```
-
-#### h. Restart the app and preview its logs
-
-```bash
 systemctl start immich-ml immich-web && tail -f /var/log/immich/web.log
 ```
 
-</div>
+### 8. Restore the database
 
-### 9. The backup contains DB dump
+Open the new instance in the browser and choose to restore from a backup during onboarding ([Immich restore docs](https://docs.immich.app/administration/backup-and-restore/#restore-from-onboarding)).
 
-New immich instance should be able to be initialized using this db dump. [Immich restore docs](https://docs.immich.app/administration/backup-and-restore/#restore-from-onboarding)
+Pick the `uploaded-custom-immich-db-backup-*` dump. The pre-backup hook makes it while Immich is stopped, so it matches the backed-up files exactly. The new instance must run the same or a newer Immich version than the one in the dump's name.
 
-### 10. Verify the restore
+### 9. Verify the restore
 
-Once the app is running, confirm the restore worked:
+- Log in with your existing admin credentials.
+- Administration → Server Stats: photo and video counts match the original instance.
+- Albums, people, shared links and user accounts are all there.
+- Old and recent photos open in full size, a video plays, smart search works.
+- Administration → Jobs: no big queues of thumbnail or transcoding jobs.
 
-- Log in with your existing admin credentials
-- Browse to a known album or timeline - previously uploaded photos and videos should be visible
-- Check that user accounts are intact under Administration → Users
-- If you spot test/placeholder albums from the fresh install, delete them
+### 10. Clean up
+
+After a test restore, remove the container and the restored data:
+
+```bash
+pct stop <ID> && pct destroy <ID>
+rm -rf /mnt/immich-media/test-backup
+```
+
+`test-backup` isn't one of the paths in the Backrest plan, so it never ends up in a backup.
 
 #### First restore test
 
